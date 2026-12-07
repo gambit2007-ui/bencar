@@ -3,10 +3,62 @@
 
 @theme {
   --font-sans: "Inter", ui-sans-serif, system-ui, sans-serif;
+  --color-midnight: #071524;
+  --color-zinc-950: #0d2034;
+  --color-zinc-900: #142b43;
+  --color-zinc-800: #2d4c64;
+  --color-zinc-700: #8ca2b5;
+  --color-zinc-600: #9fb3c4;
+  --color-zinc-500: #aabcca;
+  --color-zinc-400: #c2d0da;
+  --color-zinc-300: #dde6eb;
+  --color-zinc-200: #eaf0f2;
+  --color-zinc-100: #f3f6f6;
+  --color-orange-300: #e5bd89;
+  --color-orange-400: #d5a36a;
+  --color-orange-500: #ba8248;
+  --color-orange-600: #925a2d;
+  --color-orange-700: #78451f;
+  --color-amber-500: #b7834c;
+  --color-amber-600: #986630;
+  --color-amber-700: #794b24;
 }
 
 @layer base {
   body {
     @apply font-sans;
+    background-color: #071524;
+  }
+}
+
+@layer components {
+  .app-shell {
+    background:
+      radial-gradient(circle at 82% -12%, rgb(213 163 106 / 12%), transparent 34%),
+      linear-gradient(155deg, #071524 0%, #0a1d31 58%, #081726 100%);
+  }
+
+}
+
+@media (max-width: 1023px) {
+  .mobile-header {
+    padding-top: calc(0.75rem + env(safe-area-inset-top));
+  }
+
+  .mobile-sidebar {
+    padding-top: env(safe-area-inset-top);
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+
+  .mobile-main {
+    padding-bottom: calc(6.5rem + env(safe-area-inset-bottom));
+  }
+
+  .mobile-bottom-nav {
+    padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
+  }
+
+  .mobile-modal {
+    padding-bottom: env(safe-area-inset-bottom);
   }
 }

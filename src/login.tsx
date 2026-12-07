@@ -127,7 +127,7 @@ export default function Login({ onLoginSuccess }: LoginProps) {
   };
 
   return (
-    <div className="min-h-screen bg-black flex items-center justify-center px-4">
+    <div className="min-h-screen app-shell flex items-center justify-center px-4">
       <div className="w-full max-w-md bg-zinc-950 border border-zinc-800 rounded-3xl shadow-2xl overflow-hidden">
         <div className="p-8 border-b border-zinc-800 bg-zinc-900">
           <div className="flex items-center gap-3 mb-4">
@@ -137,10 +137,10 @@ export default function Login({ onLoginSuccess }: LoginProps) {
 
             <div>
               <h1 className="text-2xl font-black text-white tracking-tight">
-                BENCAR
+                ROBERTO
               </h1>
               <p className="text-xs font-extrabold text-orange-400 tracking-[0.25em] uppercase">
-                Automóveis
+                AUTOS
               </p>
             </div>
           </div>
@@ -182,7 +182,7 @@ export default function Login({ onLoginSuccess }: LoginProps) {
                 placeholder="seuemail@exemplo.com"
                 autoComplete="email"
                 disabled={loading || resetLoading}
-                className="w-full pl-11 pr-4 py-3 bg-black border border-zinc-800 rounded-xl text-white placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-orange-500/30 disabled:opacity-60"
+                className="w-full pl-11 pr-4 py-3 bg-midnight border border-zinc-800 rounded-xl text-white placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-orange-500/30 disabled:opacity-60"
               />
             </div>
           </div>
@@ -204,7 +204,7 @@ export default function Login({ onLoginSuccess }: LoginProps) {
                 placeholder="Digite sua senha"
                 autoComplete="current-password"
                 disabled={loading || resetLoading}
-                className="w-full pl-11 pr-12 py-3 bg-black border border-zinc-800 rounded-xl text-white placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-orange-500/30 disabled:opacity-60"
+                className="w-full pl-11 pr-12 py-3 bg-midnight border border-zinc-800 rounded-xl text-white placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-orange-500/30 disabled:opacity-60"
               />
 
               <button

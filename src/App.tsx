@@ -37,6 +37,7 @@ import {
 import { Session } from '@supabase/supabase-js';
 import { supabase } from './lib/supabase';
 import Login from './login';
+import { calculateVehicleResult, currentMonthKey, summarizeVehicleFinances } from './utils/vehicleFinance';
 
 /* =========================
    TYPES
@@ -158,6 +159,9 @@ type DashboardStats = {
   totalSales: number;
   totalPurchases: number;
   totalProfit: number;
+  realizedRoi: number | null;
+  projectedProfit: number;
+  projectedRoi: number | null;
 };
 
 /* =========================
@@ -167,6 +171,8 @@ type DashboardStats = {
 const STORAGE_BUCKET = 'uploads';
 
 const num = (v: unknown) => Number(v || 0);
+const formatRoi = (value: number | null | undefined) =>
+  value == null ? '--' : value.toLocaleString('pt-BR', { minimumFractionDigits: 2 }) + '%';
 
 const formatYMD = (ymd?: string | null) => {
   if (!ymd) return '';
@@ -390,7 +396,7 @@ const VehicleCard = ({
 
           <button
             onClick={() => onDelete(vehicle.id)}
-            className="p-2 text-red-500 hover:text-white hover:bg-red-600 rounded-lg transition-all border border-red-100 flex items-center gap-1"
+            className="p-2 text-red-500 hover:text-white hover:bg-red-600 rounded-lg transition-all border border-red-500/30 flex items-center gap-1"
             title="Excluir Veículo"
           >
             <Trash2 className="w-4 h-4" />
@@ -578,6 +584,24 @@ export default function App() {
   }, [session]);
 
   useEffect(() => {
+    window.scrollTo(0, 0);
+  }, [activeTab]);
+
+  useEffect(() => {
+    if (!isSidebarOpen) return;
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setIsSidebarOpen(false);
+    };
+    window.addEventListener('keydown', closeOnEscape);
+    return () => {
+      document.body.style.overflow = previousOverflow;
+      window.removeEventListener('keydown', closeOnEscape);
+    };
+  }, [isSidebarOpen]);
+
+  useEffect(() => {
     const total = Math.max(1, Math.ceil(clients.length / PAGE_SIZE));
     setClientsPage((prev) => Math.min(prev, total));
   }, [clients.length]);
@@ -740,8 +764,13 @@ export default function App() {
     }
   };
 
+  const finance = useMemo(
+    () => summarizeVehicleFinances(vehicles, sales, expenses),
+    [vehicles, sales, expenses],
+  );
+
   const { stats, monthlyReports } = useMemo(() => {
-    const currentMonth = new Date().toISOString().slice(0, 7);
+    const currentMonth = currentMonthKey();
 
     let stockCount = 0;
     let stockValue = 0;
@@ -749,7 +778,6 @@ export default function App() {
     let totalPurchases = 0;
 
     let totalSales = 0;
-    let totalSalesProfit = 0;
     let monthlyRevenue = 0;
     let monthlyProfit = 0;
 
@@ -765,7 +793,7 @@ export default function App() {
       totalPurchases += purchase;
       if (v.status !== 'Vendido') {
         stockCount += 1;
-        stockValue += purchase;
+        stockValue += purchase + (finance.expensesByVehicle.get(v.id) || 0);
         stockSaleValue += num(v.sale_value);
       }
 
@@ -779,9 +807,8 @@ export default function App() {
 
     for (const s of sales) {
       const salePrice = num(s.sale_price);
-      const profit = num(s.profit);
+      const profit = finance.saleResults.get(s.id)?.profit ?? num(s.profit);
       totalSales += salePrice;
-      totalSalesProfit += profit;
 
       const month = monthKey(s.sale_date);
       if (!month) continue;
@@ -808,7 +835,7 @@ export default function App() {
       expensesByMonth.set(month, rows);
     }
 
-    const totalProfit = totalSalesProfit - overallExpenses;
+    const totalProfit = finance.realizedProfit;
     const cashValue = totalSales - totalPurchases - overallExpenses;
 
     const stats: DashboardStats = {
@@ -822,6 +849,9 @@ export default function App() {
       totalSales,
       totalPurchases,
       totalProfit,
+      realizedRoi: finance.realizedRoi,
+      projectedProfit: finance.projectedProfit,
+      projectedRoi: finance.projectedRoi,
     };
 
     const allMonths = new Set<string>([
@@ -834,12 +864,15 @@ export default function App() {
       .sort((a, b) => b.localeCompare(a))
       .slice(0, 12)
       .map((month) => {
-        const salesDetails = salesByMonth.get(month) || [];
+        const salesDetails = (salesByMonth.get(month) || []).map((sale) => ({
+          ...sale,
+          profit: finance.saleResults.get(sale.id)?.profit ?? num(sale.profit),
+        }));
         const expenseDetails = expensesByMonth.get(month) || [];
         const purchaseDetails = purchasesByMonth.get(month) || [];
 
         const revenue = salesDetails.reduce((sum, s) => sum + num(s.sale_price), 0);
-        const grossProfit = salesDetails.reduce((sum, s) => sum + num(s.profit), 0);
+        const grossProfit = salesDetails.reduce((sum, s) => sum + num(s.profit) + (finance.expensesByVehicle.get(s.vehicle_id) || 0), 0);
         const expensesTotal = expenseDetails.reduce(
           (sum, e) => sum + num(e.amount),
           0,
@@ -848,7 +881,7 @@ export default function App() {
           (sum, v) => sum + num(v.purchase_value),
           0,
         );
-        const netProfit = grossProfit - expensesTotal;
+        const netProfit = salesDetails.reduce((sum, s) => sum + num(s.profit), 0);
         const cashBalance = revenue - expensesTotal - purchases;
 
         const cashflow: CashFlowItem[] = [
@@ -891,7 +924,7 @@ export default function App() {
       });
 
     return { stats, monthlyReports };
-  }, [vehicles, sales, expenses]);
+  }, [vehicles, sales, expenses, finance]);
 
   const handleEditVehicle = (vehicle: Vehicle) => {
     setSelectedVehicle(vehicle);
@@ -1200,6 +1233,13 @@ export default function App() {
     { name: 'Relatórios', icon: BarChart3 },
   ];
 
+  const mobileMenuItems = [
+    { name: 'Início', label: 'Início', icon: LayoutDashboard },
+    { name: 'Carros/Motos', label: 'Veículos', icon: Car },
+    { name: 'Checklist', label: 'Checklist', icon: ClipboardCheck },
+    { name: 'Clientes', label: 'Clientes', icon: Users },
+  ];
+
   const renderContent = () => {
     switch (activeTab) {
       case 'Início':
@@ -1299,7 +1339,7 @@ export default function App() {
                   setVehicleUploadFiles([]);
                   setIsAddModalOpen(true);
                 }}
-                className="w-full sm:w-auto bg-orange-600 text-white px-4 py-2 rounded-xl font-bold flex items-center justify-center gap-2 hover:bg-orange-700 transition-colors shadow-lg shadow-red-600/20"
+                className="w-full sm:w-auto bg-orange-600 text-white px-4 py-2 rounded-xl font-bold flex items-center justify-center gap-2 hover:bg-orange-700 transition-colors shadow-lg shadow-orange-600/15"
               >
                 <Plus className="w-5 h-5" />
                 Novo Veículo
@@ -1357,7 +1397,7 @@ export default function App() {
                   setSaleChecklistUploadFiles([]);
                   setIsSaleChecklistModalOpen(true);
                 }}
-                className="w-full sm:w-auto bg-orange-600 text-white px-4 py-2 rounded-xl font-bold flex items-center justify-center gap-2 hover:bg-orange-700 transition-colors shadow-lg shadow-red-600/20"
+                className="w-full sm:w-auto bg-orange-600 text-white px-4 py-2 rounded-xl font-bold flex items-center justify-center gap-2 hover:bg-orange-700 transition-colors shadow-lg shadow-orange-600/15"
               >
                 <Plus className="w-5 h-5" />
                 Novo Checklist
@@ -1402,7 +1442,7 @@ export default function App() {
                           );
                         }
                       }}
-                      className="p-2 text-red-500 hover:bg-red-50 rounded-lg"
+                      className="p-2 text-red-500 hover:bg-red-500/10 rounded-lg"
                       title="Excluir"
                     >
                       <Trash2 className="w-5 h-5" />
@@ -1491,7 +1531,7 @@ export default function App() {
                   setClientUploadFiles([]);
                   setIsClientModalOpen(true);
                 }}
-                className="w-full sm:w-auto bg-orange-600 text-white px-4 py-2 rounded-xl font-bold flex items-center justify-center gap-2 hover:bg-orange-700 transition-colors shadow-lg shadow-red-600/20"
+                className="w-full sm:w-auto bg-orange-600 text-white px-4 py-2 rounded-xl font-bold flex items-center justify-center gap-2 hover:bg-orange-700 transition-colors shadow-lg shadow-orange-600/15"
               >
                 <Plus className="w-5 h-5" />
                 Novo Cliente
@@ -1509,7 +1549,7 @@ export default function App() {
                   </tr>
                 </thead>
 
-                <tbody className="divide-y divide-zinc-100">
+                <tbody className="divide-y divide-zinc-800">
                   {paginatedClients.map((c) => (
                     <tr key={c.id} className="hover:bg-zinc-900 transition-colors">
                       <td className="px-6 py-4 font-medium">{c.name}</td>
@@ -1594,7 +1634,7 @@ export default function App() {
 
               <button
                 onClick={() => { setSelectedExpense(null); setIsExpenseModalOpen(true); }}
-                className="w-full sm:w-auto bg-orange-600 text-white px-4 py-2 rounded-xl font-bold flex items-center justify-center gap-2 hover:bg-orange-700 transition-colors shadow-lg shadow-red-600/20"
+                className="w-full sm:w-auto bg-orange-600 text-white px-4 py-2 rounded-xl font-bold flex items-center justify-center gap-2 hover:bg-orange-700 transition-colors shadow-lg shadow-orange-600/15"
               >
                 <Plus className="w-5 h-5" />
                 Nova Despesa
@@ -1613,7 +1653,7 @@ export default function App() {
                   </tr>
                 </thead>
 
-                <tbody className="divide-y divide-zinc-100">
+                <tbody className="divide-y divide-zinc-800">
                   {paginatedExpenses.map((e) => (
                     <tr key={e.id} className="hover:bg-zinc-900 transition-colors">
                       <td className="px-6 py-4 font-medium">
@@ -1706,7 +1746,7 @@ export default function App() {
 
               <button
                 onClick={() => setIsSaleModalOpen(true)}
-                className="w-full sm:w-auto bg-orange-600 text-white px-4 py-2 rounded-xl font-bold flex items-center justify-center gap-2 hover:bg-orange-700 transition-colors shadow-lg shadow-red-600/20"
+                className="w-full sm:w-auto bg-orange-600 text-white px-4 py-2 rounded-xl font-bold flex items-center justify-center gap-2 hover:bg-orange-700 transition-colors shadow-lg shadow-orange-600/15"
               >
                 <Plus className="w-5 h-5" />
                 Nova Venda
@@ -1722,11 +1762,12 @@ export default function App() {
                     <th className="px-6 py-4">Data</th>
                     <th className="px-6 py-4">Valor</th>
                     <th className="px-6 py-4">Lucro</th>
+                    <th className="px-6 py-4">ROI</th>
                     <th className="px-6 py-4 text-right">Acoes</th>
                   </tr>
                 </thead>
 
-                <tbody className="divide-y divide-zinc-100">
+                <tbody className="divide-y divide-zinc-800">
                   {paginatedSales.map((s) => (
                     <tr key={s.id} className="hover:bg-zinc-900 transition-colors">
                       <td className="px-6 py-4 font-medium">
@@ -1742,7 +1783,10 @@ export default function App() {
                         R$ {num(s.sale_price).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
                       </td>
                       <td className="px-6 py-4 font-bold text-emerald-600">
-                        R$ {num(s.profit).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                        R$ {num(finance.saleResults.get(s.id)?.profit ?? s.profit).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                      </td>
+                      <td className="px-6 py-4 font-bold text-emerald-400">
+                        {formatRoi(finance.saleResults.get(s.id)?.roi)}
                       </td>
                       <td className="px-6 py-4 text-right">
                         <button
@@ -1759,7 +1803,7 @@ export default function App() {
                   {sales.length === 0 && (
                     <tr>
                       <td
-                        colSpan={6}
+                        colSpan={7}
                         className="px-6 py-20 text-center text-zinc-400"
                       >
                         Nenhuma venda registrada recentemente.
@@ -1810,7 +1854,7 @@ export default function App() {
 
             <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
               <StatCard
-                title="Caixa Geral"
+                title="Caixa estimado"
                 value={`R$ ${num(stats.cashValue).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}`}
                 icon={DollarSign}
                 colorClass="bg-orange-600"
@@ -1822,16 +1866,34 @@ export default function App() {
                 colorClass="bg-orange-500"
               />
               <StatCard
-                title="Projeção de Venda"
+                title="Receita Projetada"
                 value={`R$ ${num(stats.stockSaleValue).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}`}
                 icon={TrendingUp}
                 colorClass="bg-amber-500"
               />
               <StatCard
-                title="Total de Lucro"
+                title="Lucro Realizado"
                 value={`R$ ${num(stats.totalProfit).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}`}
                 icon={BarChart3}
                 colorClass="bg-emerald-600"
+              />
+              <StatCard
+                title="ROI Realizado"
+                value={formatRoi(stats.realizedRoi)}
+                icon={TrendingUp}
+                colorClass="bg-emerald-700"
+              />
+              <StatCard
+                title="Lucro Projetado"
+                value={'R$ ' + num(stats.projectedProfit).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                icon={TrendingUp}
+                colorClass="bg-amber-600"
+              />
+              <StatCard
+                title="ROI Projetado"
+                value={formatRoi(stats.projectedRoi)}
+                icon={TrendingUp}
+                colorClass="bg-amber-700"
               />
               <StatCard
                 title="Total de Compras"
@@ -1862,8 +1924,8 @@ export default function App() {
                     className="w-full p-4 sm:p-5 flex flex-col sm:flex-row gap-4 sm:items-center sm:justify-between hover:bg-zinc-900 transition-colors"
                   >
                     <div className="flex items-center gap-4">
-                      <div className="bg-zinc-100 p-2 rounded-lg">
-                        <Calendar className="w-5 h-5 text-zinc-400" />
+                      <div className="bg-zinc-900 p-2 rounded-lg">
+                        <Calendar className="w-5 h-5 text-orange-400" />
                       </div>
                       <div className="text-left">
                         <p className="font-bold text-white">
@@ -1881,7 +1943,7 @@ export default function App() {
                     <div className="flex items-center gap-3 sm:gap-6">
                       <div className="text-right">
                         <p className="text-xs text-zinc-400 uppercase font-bold tracking-wider">
-                          Lucro (vendas - despesas)
+                          Lucro realizado nas vendas
                         </p>
                         <p
                           className={`font-bold ${
@@ -1895,7 +1957,7 @@ export default function App() {
                           })}
                         </p>
                         <p className="text-xs text-zinc-400 mt-1">
-                          Caixa: R$ {num(report.cashBalance).toLocaleString('pt-BR', {
+                          Saldo do mês (estimado): R$ {num(report.cashBalance).toLocaleString('pt-BR', {
                             minimumFractionDigits: 2,
                           })}
                         </p>
@@ -1938,7 +2000,7 @@ export default function App() {
                               <p className="text-xs font-bold text-zinc-400 uppercase">
                                 Compras
                               </p>
-                              <p className="text-lg font-bold text-zinc-700">
+                              <p className="text-lg font-bold text-zinc-300">
                                 R$ {num(report.purchases).toLocaleString('pt-BR')}
                               </p>
                             </div>
@@ -1965,7 +2027,7 @@ export default function App() {
                                   {
                                     name: 'Vendas',
                                     value: num(report.revenue),
-                                    color: '#f97316',
+                                    color: '#ba8248',
                                   },
                                   {
                                     name: 'Despesas',
@@ -1975,7 +2037,7 @@ export default function App() {
                                   {
                                     name: 'Compras',
                                     value: num(report.purchases),
-                                    color: '#fb923c',
+                                    color: '#d5a36a',
                                   },
                                   {
                                     name: 'Lucro',
@@ -1990,18 +2052,18 @@ export default function App() {
                                 <CartesianGrid
                                   strokeDasharray="3 3"
                                   vertical={false}
-                                  stroke="#2f2f2f"
+                                  stroke="#2d4c64"
                                 />
                                 <XAxis
                                   dataKey="name"
                                   axisLine={false}
                                   tickLine={false}
-                                  tick={{ fontSize: 12, fill: '#a1a1aa' }}
+                                  tick={{ fontSize: 12, fill: '#9fb3c4' }}
                                 />
                                 <YAxis
                                   axisLine={false}
                                   tickLine={false}
-                                  tick={{ fontSize: 12, fill: '#a1a1aa' }}
+                                  tick={{ fontSize: 12, fill: '#9fb3c4' }}
                                 />
                                 <Tooltip
                                   formatter={(value: number) => [
@@ -2015,9 +2077,9 @@ export default function App() {
                                   barSize={14}
                                 >
                                   {[
-                                    { color: '#f97316' },
+                                    { color: '#ba8248' },
                                     { color: '#ef4444' },
-                                    { color: '#fb923c' },
+                                    { color: '#d5a36a' },
                                     {
                                       color:
                                         num(report.netProfit) >= 0
@@ -2100,7 +2162,7 @@ export default function App() {
 
   if (authLoading) {
     return (
-      <div className="min-h-screen bg-black flex items-center justify-center text-white">
+      <div className="min-h-screen app-shell flex items-center justify-center text-white">
         <div className="flex items-center gap-3 text-zinc-300">
           <Loader2 className="w-5 h-5 animate-spin text-orange-400" />
           <span>Carregando sistema...</span>
@@ -2114,7 +2176,7 @@ export default function App() {
   }
 
   return (
-    <div className="min-h-screen bg-black font-sans text-white overflow-x-hidden">
+    <div className="min-h-screen app-shell font-sans text-white overflow-x-hidden">
       <AnimatePresence>
         {isSidebarOpen && (
           <motion.div
@@ -2128,23 +2190,23 @@ export default function App() {
       </AnimatePresence>
 
       <aside
+        id="app-sidebar"
+        aria-label="Navegação principal"
         className={`fixed inset-y-0 left-0 w-[86vw] max-w-72 bg-zinc-950 border-r border-zinc-800 z-50 transition-transform duration-300 transform ${
           isSidebarOpen ? 'translate-x-0' : '-translate-x-full'
-        } lg:translate-x-0`}
+        } lg:translate-x-0 mobile-sidebar overflow-y-auto overscroll-contain`}
       >
         <div className="p-6 border-b border-zinc-800 flex items-center justify-between">
           <div className="flex items-center gap-3">
-            <img
-              src="/bencar-logo.jpeg"
-              alt="Bencar Automóveis"
-              className="h-10 w-auto object-contain"
-            />
+            <div className="h-10 w-10 shrink-0 rounded-xl bg-orange-600/15 border border-orange-500/20 flex items-center justify-center">
+              <Car className="h-6 w-6 text-orange-400" />
+            </div>
             <div className="leading-tight">
               <h1 className="text-base font-black text-white tracking-tight">
-                BENCAR
+                ROBERTO
               </h1>
               <p className="text-[10px] font-extrabold text-orange-400 tracking-widest">
-                AUTOMÓVEIS
+                AUTOS
               </p>
             </div>
           </div>
@@ -2152,12 +2214,13 @@ export default function App() {
           <button
             onClick={() => setIsSidebarOpen(false)}
             className="lg:hidden p-2 text-zinc-400"
+            aria-label="Fechar menu"
           >
             <X className="w-6 h-6" />
           </button>
         </div>
 
-        <nav className="p-4 space-y-1">
+        <nav className="p-4 space-y-1" aria-label="Todas as seções">
           {menuItems.map((item) => (
             <button
               key={item.name}
@@ -2165,6 +2228,7 @@ export default function App() {
                 setActiveTab(item.name);
                 setIsSidebarOpen(false);
               }}
+              aria-current={activeTab === item.name ? 'page' : undefined}
               className={`w-full flex items-center gap-3 px-4 py-3 rounded-xl text-sm font-semibold transition-all ${
                 activeTab === item.name
                   ? 'bg-orange-600 text-white'
@@ -2185,14 +2249,22 @@ export default function App() {
         </nav>
       </aside>
 
-      <main className="lg:ml-72 min-h-screen">
-        <header className="sticky top-0 bg-black/80 backdrop-blur-md border-b border-zinc-800 p-3 sm:p-4 flex items-center justify-between z-30">
+      <main className="lg:ml-72 min-h-screen mobile-main">
+        <header className="sticky top-0 bg-midnight/90 backdrop-blur-md border-b border-zinc-800 p-3 sm:p-4 flex items-center justify-between z-30 mobile-header">
           <button
             onClick={() => setIsSidebarOpen(true)}
-            className="lg:hidden p-2 text-zinc-600"
+            className="lg:hidden p-2 text-zinc-300"
+            aria-label="Abrir menu"
+            aria-expanded={isSidebarOpen}
+            aria-controls="app-sidebar"
           >
             <Menu className="w-6 h-6" />
           </button>
+
+          <div className="min-w-0 flex-1 pl-2 lg:hidden">
+            <p className="text-[10px] font-bold tracking-widest text-orange-400">ROBERTO AUTOS</p>
+            <p className="truncate text-sm font-semibold text-white">{activeTab}</p>
+          </div>
 
           <div className="flex items-center gap-4 ml-auto">
             <div className="hidden md:flex items-center text-sm text-zinc-400">
@@ -2208,8 +2280,8 @@ export default function App() {
               <span className="hidden md:inline">Sair</span>
             </button>
 
-            <div className="w-10 h-10 rounded-full bg-orange-600/15 flex items-center justify-center text-orange-400 border border-orange-500/20 font-bold">
-              G
+            <div className="hidden sm:flex w-10 h-10 rounded-full bg-orange-600/15 items-center justify-center text-orange-400 border border-orange-500/20 font-bold">
+              R
             </div>
           </div>
         </header>
@@ -2226,6 +2298,41 @@ export default function App() {
         </div>
       </main>
 
+      <nav className="mobile-bottom-nav fixed inset-x-0 bottom-0 z-30 border-t border-zinc-800 bg-zinc-950/95 backdrop-blur-xl lg:hidden" aria-label="Navegação rápida">
+        <div className="mx-auto grid max-w-xl grid-cols-5 gap-1 px-2 pt-2">
+          {mobileMenuItems.map((item) => (
+            <button
+              key={item.name}
+              type="button"
+              onClick={() => {
+                setActiveTab(item.name);
+                setIsSidebarOpen(false);
+              }}
+              aria-current={activeTab === item.name ? 'page' : undefined}
+              className={`flex min-h-14 min-w-0 flex-col items-center justify-center gap-1 rounded-xl px-1 text-[10px] font-semibold transition-colors ${
+                activeTab === item.name ? 'bg-orange-600/15 text-orange-300' : 'text-zinc-400'
+              }`}
+            >
+              <item.icon className="h-5 w-5 shrink-0" />
+              <span className="truncate">{item.label}</span>
+            </button>
+          ))}
+          <button
+            type="button"
+            onClick={() => setIsSidebarOpen(true)}
+            aria-label="Abrir outras seções"
+            aria-expanded={isSidebarOpen}
+            aria-controls="app-sidebar"
+            className={`flex min-h-14 min-w-0 flex-col items-center justify-center gap-1 rounded-xl px-1 text-[10px] font-semibold transition-colors ${
+              mobileMenuItems.some((item) => item.name === activeTab) ? 'text-zinc-400' : 'bg-orange-600/15 text-orange-300'
+            }`}
+          >
+            <Menu className="h-5 w-5 shrink-0" />
+            <span>Mais</span>
+          </button>
+        </div>
+      </nav>
+
       {/* MODAL VEÍCULO */}
       <AnimatePresence>
         {isAddModalOpen && (
@@ -2241,7 +2348,7 @@ export default function App() {
               initial={{ opacity: 0, scale: 0.95, y: 20 }}
               animate={{ opacity: 1, scale: 1, y: 0 }}
               exit={{ opacity: 0, scale: 0.95, y: 20 }}
-              className="relative w-full sm:max-w-2xl bg-zinc-950 rounded-t-3xl sm:rounded-3xl shadow-2xl overflow-hidden border border-zinc-800 max-h-[92vh] flex flex-col"
+              className="relative w-full sm:max-w-2xl bg-zinc-950 rounded-t-3xl sm:rounded-3xl shadow-2xl overflow-hidden border border-zinc-800 max-h-[92dvh] flex flex-col mobile-modal"
             >
               <div className="p-4 sm:p-6 border-b border-zinc-800 flex items-center justify-between bg-zinc-900">
                 <h2 className="text-xl font-bold text-white">
@@ -2539,7 +2646,7 @@ export default function App() {
                         setIsAddModalOpen(false);
                         handleDeleteVehicle(selectedVehicle.id);
                       }}
-                      className="px-6 py-3 border border-red-200 text-red-600 rounded-xl font-bold hover:bg-red-50 transition-colors flex items-center gap-2"
+                      className="px-6 py-3 border border-red-500/30 text-red-600 rounded-xl font-bold hover:bg-red-500/10 transition-colors flex items-center gap-2"
                     >
                       <Trash2 className="w-4 h-4" />
                       Excluir
@@ -2556,7 +2663,7 @@ export default function App() {
 
                   <button
                     type="submit"
-                    className="flex-1 px-6 py-3 bg-orange-600 text-white rounded-xl font-bold hover:bg-orange-700 transition-colors shadow-lg shadow-red-600/20"
+                    className="flex-1 px-6 py-3 bg-orange-600 text-white rounded-xl font-bold hover:bg-orange-700 transition-colors shadow-lg shadow-orange-600/15"
                   >
                     {selectedVehicle ? 'Atualizar' : 'Salvar'} Veículo
                   </button>
@@ -2582,7 +2689,7 @@ export default function App() {
               initial={{ opacity: 0, scale: 0.95, y: 20 }}
               animate={{ opacity: 1, scale: 1, y: 0 }}
               exit={{ opacity: 0, scale: 0.95, y: 20 }}
-              className="relative w-full sm:max-w-lg bg-zinc-950 rounded-t-3xl sm:rounded-3xl shadow-2xl overflow-hidden border border-zinc-800 max-h-[92vh] flex flex-col"
+              className="relative w-full sm:max-w-lg bg-zinc-950 rounded-t-3xl sm:rounded-3xl shadow-2xl overflow-hidden border border-zinc-800 max-h-[92dvh] flex flex-col mobile-modal"
             >
               <div className="p-4 sm:p-6 border-b border-zinc-800 flex items-center justify-between bg-zinc-900">
                 <h2 className="text-xl font-bold text-white">
@@ -2785,7 +2892,7 @@ export default function App() {
                         setIsClientModalOpen(false);
                         handleDeleteClient(selectedClient.id);
                       }}
-                      className="px-6 py-3 border border-red-200 text-red-600 rounded-xl font-bold hover:bg-red-50 transition-colors flex items-center gap-2"
+                      className="px-6 py-3 border border-red-500/30 text-red-600 rounded-xl font-bold hover:bg-red-500/10 transition-colors flex items-center gap-2"
                     >
                       <Trash2 className="w-4 h-4" />
                       Excluir
@@ -2828,7 +2935,7 @@ export default function App() {
               initial={{ opacity: 0, scale: 0.95, y: 20 }}
               animate={{ opacity: 1, scale: 1, y: 0 }}
               exit={{ opacity: 0, scale: 0.95, y: 20 }}
-              className="relative w-full sm:max-w-lg bg-zinc-950 rounded-t-3xl sm:rounded-3xl shadow-2xl overflow-hidden border border-zinc-800 max-h-[92vh] flex flex-col"
+              className="relative w-full sm:max-w-lg bg-zinc-950 rounded-t-3xl sm:rounded-3xl shadow-2xl overflow-hidden border border-zinc-800 max-h-[92dvh] flex flex-col mobile-modal"
             >
               <div className="p-4 sm:p-6 border-b border-zinc-800 flex items-center justify-between bg-zinc-900">
                 <h2 className="text-xl font-bold text-white">Registrar Venda</h2>
@@ -2856,12 +2963,11 @@ export default function App() {
                     const vehicle = vehicles.find((v) => v.id === vehicleId);
                     if (!vehicle) throw new Error('Veículo não encontrado');
 
-                    const vehicleExpenses = expenses
-                      .filter((ex) => Number(ex.vehicle_id) === vehicleId)
-                      .reduce((sum, ex) => sum + num(ex.amount), 0);
-
-                    const profit =
-                      salePrice - (num(vehicle.purchase_value) + vehicleExpenses);
+                    const profit = calculateVehicleResult(
+                      num(vehicle.purchase_value),
+                      finance.expensesByVehicle.get(vehicleId) || 0,
+                      salePrice,
+                    ).profit;
 
                     const { data: insertedSale, error } = await supabase
                       .from('sales')
@@ -3013,7 +3119,7 @@ export default function App() {
               initial={{ opacity: 0, scale: 0.95, y: 20 }}
               animate={{ opacity: 1, scale: 1, y: 0 }}
               exit={{ opacity: 0, scale: 0.95, y: 20 }}
-              className="relative w-full sm:max-w-lg bg-zinc-950 rounded-t-3xl sm:rounded-3xl shadow-2xl overflow-hidden border border-zinc-800 max-h-[92vh] flex flex-col"
+              className="relative w-full sm:max-w-lg bg-zinc-950 rounded-t-3xl sm:rounded-3xl shadow-2xl overflow-hidden border border-zinc-800 max-h-[92dvh] flex flex-col mobile-modal"
             >
               <div className="p-4 sm:p-6 border-b border-zinc-800 flex items-center justify-between bg-zinc-900">
                 <h2 className="text-xl font-bold text-white">Nova Despesa</h2>
@@ -3149,7 +3255,7 @@ export default function App() {
               initial={{ opacity: 0, scale: 0.95, y: 20 }}
               animate={{ opacity: 1, scale: 1, y: 0 }}
               exit={{ opacity: 0, scale: 0.95, y: 20 }}
-              className="relative w-full sm:max-w-2xl bg-zinc-950 rounded-t-3xl sm:rounded-3xl shadow-2xl overflow-hidden border border-zinc-800 max-h-[92vh] flex flex-col"
+              className="relative w-full sm:max-w-2xl bg-zinc-950 rounded-t-3xl sm:rounded-3xl shadow-2xl overflow-hidden border border-zinc-800 max-h-[92dvh] flex flex-col mobile-modal"
             >
               <div className="p-4 sm:p-6 border-b border-zinc-800 flex items-center justify-between bg-zinc-900">
                 <h2 className="text-xl font-bold text-white">
@@ -3346,7 +3452,7 @@ export default function App() {
               initial={{ opacity: 0, scale: 0.95, y: 20 }}
               animate={{ opacity: 1, scale: 1, y: 0 }}
               exit={{ opacity: 0, scale: 0.95, y: 20 }}
-              className="relative w-full sm:max-w-2xl bg-zinc-950 rounded-t-3xl sm:rounded-3xl shadow-2xl overflow-hidden border border-zinc-800 max-h-[92vh] flex flex-col"
+              className="relative w-full sm:max-w-2xl bg-zinc-950 rounded-t-3xl sm:rounded-3xl shadow-2xl overflow-hidden border border-zinc-800 max-h-[92dvh] flex flex-col mobile-modal"
             >
               <div className="p-4 sm:p-6 border-b border-zinc-800 flex items-center justify-between bg-zinc-900">
                 <div>
@@ -3387,7 +3493,7 @@ export default function App() {
 
                     <button
                       onClick={() => handleDeleteChecklist(currentChecklist.id)}
-                      className="p-2 text-red-500 hover:bg-red-100 rounded-lg transition-colors"
+                      className="p-2 text-red-500 hover:bg-red-500/10 rounded-lg transition-colors"
                       title="Excluir Checklist"
                     >
                       <Trash2 className="w-4 h-4" />

@@ -6,6 +6,7 @@ import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
 import dotenv from "dotenv";
+import { currentMonthKey, summarizeVehicleFinances } from "./src/utils/vehicleFinance";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -198,17 +199,6 @@ function runMigrations() {
 }
 
 runMigrations();
-
-const vehicleCount = db.prepare("SELECT COUNT(*) as count FROM vehicles").get() as { count: number };
-if (vehicleCount.count === 0) {
-  db.prepare(`
-    INSERT INTO vehicles (brand, model, year, color, plate, mileage, purchase_value, sale_value, status, purchase_date, image_url)
-    VALUES
-    ('Ford', 'Fiesta', 2013, 'Prata', 'ABC-1234', 107123, 24180.00, 33900.00, 'Em Preparação', '2026-02-05', 'https://picsum.photos/seed/fiesta/800/600'),
-    ('Fiat', 'Punto', 2010, 'Preto', 'XYZ-5678', 85000, 24000.00, 32900.00, 'Em Estoque', '2026-02-06', 'https://picsum.photos/seed/punto/800/600'),
-    ('Volkswagen', 'Gol', 2012, 'Branco', 'GOL-1010', 120000, 18000.00, 25000.00, 'Em Estoque', '2026-02-10', 'https://picsum.photos/seed/gol/800/600')
-  `).run();
-}
 
 async function startServer() {
   const app = express();
@@ -763,55 +753,56 @@ async function startServer() {
     }
   });
 
+  const loadFinanceSummary = () => {
+    const vehicles = db.prepare("SELECT id, purchase_value, sale_value, status FROM vehicles").all() as any[];
+    const sales = db.prepare("SELECT id, vehicle_id, sale_date, sale_price, profit FROM sales").all() as any[];
+    const expenses = db.prepare("SELECT vehicle_id, amount FROM expenses").all() as any[];
+    return { vehicles, sales, finance: summarizeVehicleFinances(vehicles, sales, expenses) };
+  };
   // Stats
   app.get("/api/stats", (_req, res) => {
     try {
+      const { vehicles, sales, finance } = loadFinanceSummary();
       const totalStock = db.prepare(`
         SELECT
           COUNT(*) as count,
-          SUM(purchase_value) as total_purchase_value,
           SUM(sale_value) as total_sale_value
         FROM vehicles
         WHERE status != 'Vendido'
       `).get() as any;
 
-      const monthlySales = db.prepare(`
-        SELECT
-          SUM(sale_price) as revenue,
-          SUM(profit) as profit
-        FROM sales
-        WHERE strftime('%Y-%m', sale_date) = strftime('%Y-%m', 'now')
-      `).get() as any;
+      const currentMonth = currentMonthKey();
+      const monthlyExpenses = db.prepare("SELECT SUM(amount) AS total_expenses FROM expenses WHERE substr(date, 1, 7) = ?").get(currentMonth) as any;
 
-      const monthlyExpenses = db.prepare(`
-        SELECT SUM(amount) as total_expenses
-        FROM expenses
-        WHERE strftime('%Y-%m', date) = strftime('%Y-%m', 'now')
-      `).get() as any;
-
-      const totalSalesRow = db.prepare(`SELECT SUM(sale_price) as total_sales, SUM(profit) as total_profit FROM sales`).get() as any;
+      const totalSalesRow = db.prepare(`SELECT SUM(sale_price) as total_sales FROM sales`).get() as any;
       const totalPurchasesRow = db.prepare(`SELECT SUM(purchase_value) as total_purchases FROM vehicles`).get() as any;
       const totalExpensesRow = db.prepare(`SELECT SUM(amount) as total_expenses FROM expenses`).get() as any;
 
       const totalExpenses = Number(monthlyExpenses?.total_expenses || 0);
-      const salesProfit = Number(monthlySales?.profit || 0);
+      const salesThisMonth = sales.filter((sale) => String(sale.sale_date || "").slice(0, 7) === currentMonth);
+      const monthlyRevenue = salesThisMonth.reduce((sum, sale) => sum + Number(sale.sale_price || 0), 0);
+      const salesProfit = salesThisMonth.reduce((sum, sale) => sum + (finance.saleResults.get(sale.id)?.profit ?? Number(sale.profit || 0)), 0);
       const totalSales = Number(totalSalesRow?.total_sales || 0);
       const totalPurchases = Number(totalPurchasesRow?.total_purchases || 0);
       const overallExpenses = Number(totalExpensesRow?.total_expenses || 0);
-      const totalProfit = Number(totalSalesRow?.total_profit || 0) - overallExpenses;
+      const totalProfit = finance.realizedProfit;
       const cashValue = totalSales - totalPurchases - overallExpenses;
 
       res.json({
         stockCount: Number(totalStock?.count || 0),
-        stockValue: Number(totalStock?.total_purchase_value || 0),
+        stockValue: vehicles.filter((vehicle) => vehicle.status !== "Vendido")
+          .reduce((sum, vehicle) => sum + Number(vehicle.purchase_value || 0) + (finance.expensesByVehicle.get(vehicle.id) || 0), 0),
         stockSaleValue: Number(totalStock?.total_sale_value || 0),
-        monthlyRevenue: Number(monthlySales?.revenue || 0),
+        monthlyRevenue,
         monthlyExpenses: totalExpenses,
         monthlyProfit: salesProfit,
         cashValue,
         totalSales,
         totalPurchases,
         totalProfit,
+        realizedRoi: finance.realizedRoi,
+        projectedProfit: finance.projectedProfit,
+        projectedRoi: finance.projectedRoi,
       });
     } catch (err: any) {
       console.error("Error fetching stats:", err);
@@ -822,18 +813,10 @@ async function startServer() {
   // Monthly reports
   app.get("/api/reports/monthly", (_req, res) => {
     try {
+      const { finance } = loadFinanceSummary();
       const monthlyData: Record<string, any> = {};
 
-      const salesByMonth = db.prepare(`
-        SELECT
-          strftime('%Y-%m', sale_date) as month,
-          SUM(sale_price) as revenue,
-          SUM(profit) as gross_profit
-        FROM sales
-        GROUP BY month
-        ORDER BY month DESC
-        LIMIT 12
-      `).all() as any[];
+      const salesByMonth = db.prepare("SELECT id, vehicle_id, sale_date, sale_price, profit FROM sales").all() as any[];
 
       const expensesByMonth = db.prepare(`
         SELECT
@@ -875,9 +858,13 @@ async function startServer() {
       };
 
       salesByMonth.forEach((s) => {
-        initMonth(s.month);
-        monthlyData[s.month].revenue = Number(s.revenue || 0);
-        monthlyData[s.month].grossProfit = Number(s.gross_profit || 0);
+        const month = String(s.sale_date || "").slice(0, 7);
+        if (!month) return;
+        initMonth(month);
+        monthlyData[month].revenue += Number(s.sale_price || 0);
+        const profit = finance.saleResults.get(s.id)?.profit ?? Number(s.profit || 0);
+        monthlyData[month].grossProfit += profit + (finance.expensesByVehicle.get(s.vehicle_id) || 0);
+        monthlyData[month].netProfit += profit;
       });
 
       expensesByMonth.forEach((e) => {
@@ -923,7 +910,7 @@ async function startServer() {
         const month = (s.sale_date || "").substring(0, 7);
         if (!month) continue;
         initMonth(month);
-        monthlyData[month].salesDetails.push(s);
+        monthlyData[month].salesDetails.push({ ...s, profit: finance.saleResults.get(s.id)?.profit ?? Number(s.profit || 0) });
         monthlyData[month].cashflow.push({
           type: "Venda",
           date: s.sale_date,
@@ -955,12 +942,11 @@ async function startServer() {
       }
 
       Object.values(monthlyData).forEach((m: any) => {
-        m.netProfit = Number(m.grossProfit || 0) - Number(m.expenses || 0);
         m.cashBalance = Number(m.revenue || 0) - Number(m.expenses || 0) - Number(m.purchases || 0);
         m.cashflow.sort((a: any, b: any) => (b.date || "").localeCompare(a.date || ""));
       });
 
-      const result = Object.values(monthlyData).sort((a: any, b: any) => b.month.localeCompare(a.month));
+      const result = Object.values(monthlyData).sort((a: any, b: any) => b.month.localeCompare(a.month)).slice(0, 12);
       res.json(result);
     } catch (err: any) {
       console.error("Error fetching monthly reports:", err);

@@ -7,7 +7,7 @@ export default defineConfig({
   root: path.resolve(__dirname, 'demo'),
   plugins: [react(), tailwindcss()],
   build: {
-    outDir: path.resolve(__dirname, 'dist-demo'),
+    outDir: path.resolve(__dirname, 'demo/dist'),
     emptyOutDir: true,
   },
 });

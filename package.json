@@ -6,10 +6,11 @@
   "scripts": {
     "dev": "tsx server.ts",
     "build": "vite build",
+    "build:demo": "vite build --config vite.demo.config.ts",
     "preview": "vite preview",
     "clean": "rm -rf dist",
     "lint": "tsc --noEmit",
-    "test": "tsx --test tests/vehicleFinance.test.ts"
+    "test": "tsx --test tests/vehicleFinance.test.ts tests/demoData.test.ts"
   },
   "dependencies": {
     "@google/genai": "^1.29.0",
